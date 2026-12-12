@@ -1116,12 +1116,21 @@ func shardCustomer(t *testing.T, testReverse bool, cells []*Cell, sourceCellOrAl
 			// --timeout bounds each phase of the switch, so we also bound the whole
 			// command, which otherwise defaults to an hour.
 			reverseActionTimeout := reverseTimeout + defaultTimeout
+			reverseCtx, killReverse := context.WithCancel(context.Background())
 			reverseDone := make(chan struct{})
+			var reverseOut string
+			var reverseErr error
 			go func() {
 				defer close(reverseDone)
-				out, err = vc.VtctldClient.ExecuteCommandWithOutput(workflowType, "--workflow", workflow, "--target-keyspace", defaultTargetKs,
-					"ReverseTraffic", "--tablet-types=primary", "--timeout", reverseTimeout.String(),
+				reverseOut, reverseErr = vc.VtctldClient.ExecuteCommandWithOutputContext(reverseCtx, workflowType, "--workflow", workflow,
+					"--target-keyspace", defaultTargetKs, "ReverseTraffic", "--tablet-types=primary", "--timeout", reverseTimeout.String(),
 					"--action-timeout", reverseActionTimeout.String())
+			}()
+			// If the test fails before the command exits, kill it and wait for it,
+			// before the table is unlocked.
+			defer func() {
+				killReverse()
+				<-reverseDone
 			}()
 			canceling := false
 			waitDeadline := time.After(reverseTimeout + defaultTimeout)
@@ -1141,12 +1150,17 @@ func shardCustomer(t *testing.T, testReverse bool, cells []*Cell, sourceCellOrAl
 				}
 			}
 			require.NoError(t, unlockTable())
-			// The command exits by its --action-timeout at the latest.
+			// The command exits by its --action-timeout at the latest. If it does not,
+			// we kill it and fail.
 			select {
 			case <-reverseDone:
 			case <-time.After(reverseActionTimeout + defaultTimeout):
-				require.FailNow(t, "ReverseTraffic did not finish", "it did not exit within its action timeout of %v", reverseActionTimeout)
+				killReverse()
+				<-reverseDone
+				require.FailNow(t, "ReverseTraffic did not finish", "it did not exit within its action timeout of %v and was killed: %s",
+					reverseActionTimeout, reverseOut)
 			}
+			out, err = reverseOut, reverseErr
 			require.True(t, canceling, "ReverseTraffic did not cancel the switch after its catch-up wait timed out: %s", out)
 			require.Error(t, err)
 			require.Contains(t, out, "failed to sync up replication between the source and target")
