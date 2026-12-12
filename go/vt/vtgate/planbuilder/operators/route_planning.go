@@ -355,10 +355,11 @@ func referenceLeftJoinInput(ctx *plancontext.PlanningContext, lhs, rhs Operator,
 		return lhs, false
 	}
 	if alternate := routing.AlternateInKeyspace(right); alternate != nil &&
-		crossKeyspaceAccountable(alternate) == right && sameDirectReferenceInput(l, alternate) {
+		crossKeyspaceAccountable(alternate) == right && sameReferenceInput(l, alternate) {
 		replacement := *l
 		replacement.Source = Clone(alternate.Source)
 		replacement.Routing = alternate.Routing.Clone()
+		replacement.MergedWith = slices.Clone(alternate.MergedWith)
 		return &replacement, true
 	}
 	// Check actual keyspaces; an alternate that won't be used is not a reason
@@ -367,14 +368,41 @@ func referenceLeftJoinInput(ctx *plancontext.PlanningContext, lhs, rhs Operator,
 	return lhs, true
 }
 
-// sameDirectReferenceInput rejects alternates built before a derived-table,
-// filtering, grouping, or limit operator was attached to the route.
-func sameDirectReferenceInput(original, alternate *Route) bool {
-	a, aok := original.Source.(*Table)
-	b, bok := alternate.Source.(*Table)
-	if !aok || !bok || a.QTable == nil || b.QTable == nil ||
-		a.QTable.Alias == nil || b.QTable.Alias == nil ||
-		len(original.MergedWith) != 0 || len(original.Conditions) != 0 ||
+// sameReferenceInput verifies that an alternate covers the whole route,
+// not a reference input from before an operator was attached to it.
+func sameReferenceInput(original, alternate *Route) bool {
+	return len(original.Conditions) == 0 && len(alternate.Conditions) == 0 &&
+		TableID(original) == TableID(alternate) &&
+		sameReferenceSource(original.Source, alternate.Source)
+}
+
+// sameReferenceSource only accepts tables and structurally identical joins
+// of such tables. Derived tables, filters, grouping and limits are not
+// represented by the bare alternates and remain ineligible.
+func sameReferenceSource(original, alternate Operator) bool {
+	switch a := original.(type) {
+	case *Table:
+		b, ok := alternate.(*Table)
+		return ok && sameReferenceTable(a, b)
+	case *ApplyJoin:
+		b, ok := alternate.(*ApplyJoin)
+		if !ok || a.JoinType != b.JoinType || a.JoinPredicates == nil || b.JoinPredicates == nil ||
+			a.JoinColumns == nil || b.JoinColumns == nil ||
+			len(a.JoinColumns.columns)+len(b.JoinColumns.columns)+len(a.ExtraLHSVars)+len(b.ExtraLHSVars) != 0 ||
+			len(a.Columns)+len(b.Columns)+len(a.Vars)+len(b.Vars) != 0 {
+			return false
+		}
+		return slices.EqualFunc(a.JoinPredicates.columns, b.JoinPredicates.columns, func(x, y applyJoinColumn) bool {
+			return x.JoinPredicateID == nil && y.JoinPredicateID == nil && sqlparser.Equals.Expr(x.Original, y.Original)
+		}) && sameReferenceSource(a.LHS, b.LHS) && sameReferenceSource(a.RHS, b.RHS)
+	default:
+		return false
+	}
+}
+
+func sameReferenceTable(a, b *Table) bool {
+	if a.QTable == nil || b.QTable == nil || a.QTable.Alias == nil || b.QTable.Alias == nil ||
+		a.QTable.IsInfSchema != b.QTable.IsInfSchema ||
 		a.QTable.ID != b.QTable.ID ||
 		!sqlparser.Equals.SliceOfExpr(a.QTable.Predicates, b.QTable.Predicates) ||
 		!sqlparser.Equals.SliceOfRefOfColName(a.Columns, b.Columns) {

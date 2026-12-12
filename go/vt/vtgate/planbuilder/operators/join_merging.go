@@ -32,7 +32,11 @@ import (
 // If they can be merged, a new operator with the merged routing is returned
 // If they cannot be merged, nil is returned.
 func (jm *joinMerger) mergeJoinInputs(ctx *plancontext.PlanningContext, lhs, rhs Operator) *Route {
-	lhsRoute, rhsRoute, routingA, routingB, a, b, sameKeyspace := prepareInputRoutes(ctx, lhs, rhs)
+	var validateLHSAlternate func(*Route, *Route) bool
+	if jm.joinType == sqlparser.LeftJoinType {
+		validateLHSAlternate = sameReferenceInput
+	}
+	lhsRoute, rhsRoute, routingA, routingB, a, b, sameKeyspace := prepareInputRoutesWithAlternateCheck(ctx, lhs, rhs, validateLHSAlternate)
 	if lhsRoute == nil {
 		debugNoRewrite("apply join merge blocked: LHS or RHS is not a Route")
 		return nil
@@ -155,17 +159,6 @@ func (jm *joinMerger) guaranteesReferenceJoinDestination(routing Routing) bool {
 	if !ok {
 		return routing.OpCode().IsSingleShard()
 	}
-	// For a known literal destination, keep ordinary equality joins on the
-	// shard so MySQL can evaluate window and aggregate projections. Preserve
-	// the previously verified narrow non-equi LIMIT 1 form as well.
-	if len(jm.predicates) != 1 {
-		return false
-	}
-	comparison, ok := jm.predicates[0].(*sqlparser.ComparisonExpr)
-	if !ok || (comparison.Operator != sqlparser.EqualOp &&
-		!(comparison.Operator == sqlparser.LessThanOp && jm.derivedRHSHasLimitOne)) {
-		return false
-	}
 	if sharded.OpCode() != engine.EqualUnique || sharded.Selected == nil ||
 		len(sharded.Selected.Values) != 1 || len(sharded.Selected.ValueExprs) != 1 {
 		return false
@@ -196,7 +189,23 @@ func (jm *joinMerger) guaranteesReferenceJoinDestination(routing Routing) bool {
 		return false
 	}
 	effectiveID, err := sqlValue.ToInt64()
-	return err == nil && effectiveID == id
+	if err != nil || effectiveID != id {
+		return false
+	}
+	// The selected hash value proves the destination. The ON predicates
+	// restrict this supported merge shape, not the number of destinations.
+	// Preserve the established non-equality LIMIT 1 case as well.
+	if len(jm.predicates) == 0 {
+		return false
+	}
+	for _, predicate := range jm.predicates {
+		comparison, ok := predicate.(*sqlparser.ComparisonExpr)
+		if !ok || (comparison.Operator != sqlparser.EqualOp &&
+			!(len(jm.predicates) == 1 && comparison.Operator == sqlparser.LessThanOp && jm.derivedRHSHasLimitOne)) {
+			return false
+		}
+	}
+	return true
 }
 
 func mergeAnyShardRoutings(ctx *plancontext.PlanningContext, a, b *AnyShardRouting, joinPredicates []sqlparser.Expr, joinType sqlparser.JoinType) *AnyShardRouting {
@@ -220,12 +229,16 @@ func mergeAnyShardRoutings(ctx *plancontext.PlanningContext, a, b *AnyShardRouti
 }
 
 func prepareInputRoutes(ctx *plancontext.PlanningContext, lhs Operator, rhs Operator) (*Route, *Route, Routing, Routing, routingType, routingType, bool) {
+	return prepareInputRoutesWithAlternateCheck(ctx, lhs, rhs, nil)
+}
+
+func prepareInputRoutesWithAlternateCheck(ctx *plancontext.PlanningContext, lhs, rhs Operator, validateLHSAlternate func(*Route, *Route) bool) (*Route, *Route, Routing, Routing, routingType, routingType, bool) {
 	lhsRoute, rhsRoute := operatorsToRoutes(lhs, rhs)
 	if lhsRoute == nil || rhsRoute == nil {
 		return nil, nil, nil, nil, 0, 0, false
 	}
 
-	lhsRoute, rhsRoute, routingA, routingB, sameKeyspace := getRoutesOrAlternates(ctx, lhsRoute, rhsRoute)
+	lhsRoute, rhsRoute, routingA, routingB, sameKeyspace := getRoutesOrAlternatesWithCheck(ctx, lhsRoute, rhsRoute, validateLHSAlternate)
 
 	a, b := getRoutingType(routingA), getRoutingType(routingB)
 	return lhsRoute, rhsRoute, routingA, routingB, a, b, sameKeyspace
@@ -278,6 +291,10 @@ func (rt routingType) String() string {
 // getRoutesOrAlternates gets the Routings from each Route. If they are from different keyspaces,
 // we check if this is a table with alternates in other keyspaces that we can use
 func getRoutesOrAlternates(ctx *plancontext.PlanningContext, lhsRoute, rhsRoute *Route) (*Route, *Route, Routing, Routing, bool) {
+	return getRoutesOrAlternatesWithCheck(ctx, lhsRoute, rhsRoute, nil)
+}
+
+func getRoutesOrAlternatesWithCheck(ctx *plancontext.PlanningContext, lhsRoute, rhsRoute *Route, validateLHSAlternate func(*Route, *Route) bool) (*Route, *Route, Routing, Routing, bool) {
 	routingA := lhsRoute.Routing
 	routingB := rhsRoute.Routing
 	sameKeyspace := routingA.Keyspace() == routingB.Keyspace()
@@ -293,7 +310,8 @@ func getRoutesOrAlternates(ctx *plancontext.PlanningContext, lhsRoute, rhsRoute 
 	// If the reference route is part of DML table update target, alternate keyspace route cannot be considered.
 	if refA, ok := routingA.(*AnyShardRouting); ok &&
 		!TableID(lhsRoute).IsOverlapping(ctx.SemTable.DMLTargets) {
-		if altARoute := refA.AlternateInKeyspace(routingB.Keyspace()); altARoute != nil {
+		if altARoute := refA.AlternateInKeyspace(routingB.Keyspace()); altARoute != nil &&
+			(validateLHSAlternate == nil || validateLHSAlternate(lhsRoute, altARoute)) {
 			return altARoute, rhsRoute, altARoute.Routing, routingB, true
 		}
 	}
