@@ -289,56 +289,35 @@ func TestParseDateTime(t *testing.T) {
 func TestParseUnixTimestampString(t *testing.T) {
 	tests := []struct {
 		input         string
+		wantDateTime  string
 		wantPrecision int
 		wantZero      bool
 		wantOK        bool
 	}{
-		{
-			input:  "2020-01-02 03:04:05",
-			wantOK: true,
-		},
-		{
-			input:         "2020-01-02 03:04:05.123",
-			wantPrecision: 3,
-			wantOK:        true,
-		},
-		{
-			input:         "20200102030405.123456",
-			wantPrecision: 6,
-			wantOK:        true,
-		},
-		{
-			input:  "2020-01-02 03:04:05 ",
-			wantOK: true,
-		},
-		{
-			input:    "0000-00-00 00:00:00",
-			wantZero: true,
-			wantOK:   true,
-		},
-		{
-			input:         "0000-00-00 00:00:00.123",
-			wantPrecision: 3,
-			wantZero:      true,
-			wantOK:        true,
-		},
-		{
-			input:  "not-a-date",
-			wantOK: false,
-		},
+		{input: "2020-01-02 03:04:05", wantDateTime: "2020-01-02 03:04:05", wantOK: true},
+		{input: "2020-01-02 03:04:05.123", wantDateTime: "2020-01-02 03:04:05.123", wantPrecision: 3, wantOK: true},
+		{input: "20200102030405.123456", wantDateTime: "2020-01-02 03:04:05.123456", wantPrecision: 6, wantOK: true},
+		{input: "2020-01-02 03:04:05 ", wantDateTime: "2020-01-02 03:04:05", wantOK: true},
+		{input: "0000-00-00 00:00:00", wantZero: true, wantOK: true},
+		{input: "0000-00-00 00:00:00.123", wantPrecision: 3, wantZero: true, wantOK: true},
+		{input: "not-a-date"},
+		{input: "2020-01-02 03:04:05 trailing text"},
+		{input: "200001011034581", wantDateTime: "2000-01-01 10:34:58", wantOK: true},
+		{input: "200001011034581111111", wantDateTime: "2000-01-01 10:34:58", wantOK: true},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.input, func(t *testing.T) {
 			got, precision, ok := ParseUnixTimestampString(tc.input)
-
-			assert.Equal(t, tc.wantOK, ok)
+			require.Equal(t, tc.wantOK, ok)
 			if !tc.wantOK {
 				return
 			}
-
 			assert.Equal(t, tc.wantPrecision, precision)
 			assert.Equal(t, tc.wantZero, got.IsZero())
+			if tc.wantDateTime != "" {
+				assert.Equal(t, tc.wantDateTime, string(got.Format(uint8(precision))))
+			}
 		})
 	}
 }

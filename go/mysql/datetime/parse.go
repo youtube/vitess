@@ -288,7 +288,8 @@ func ParseDateTime(s string, l int) (DateTime, int, bool) {
 func ParseUnixTimestampString(s string) (DateTime, int, bool) {
 	s = strings.Trim(s, " \t\n\r\v\f")
 	dt, prec, ok := ParseDateTime(s, -1)
-	if ok && !dt.IsZero() {
+	if !dt.IsZero() && (ok || isCompactDateTimeWithTrailingDigits(s)) {
+		// MySQL accepts a compact YYYYMMDDhhmmss prefix and ignores extra digits
 		return dt, min(prec, DefaultPrecision), true
 	}
 	// The general datetime parser drops precision on all-zero datetime and
@@ -304,6 +305,18 @@ func ParseUnixTimestampString(s string) (DateTime, int, bool) {
 	}
 	date, ok := ParseDate(s)
 	return DateTime{Date: date}, 0, ok || !date.IsZero()
+}
+
+func isCompactDateTimeWithTrailingDigits(s string) bool {
+	if len(s) <= 14 {
+		return false
+	}
+	for i := range len(s) {
+		if !isDigit(s, i) {
+			return false
+		}
+	}
+	return true
 }
 
 func ParseDateInt64(i int64) (d Date, ok bool) {

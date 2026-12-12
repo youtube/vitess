@@ -704,6 +704,10 @@ func TestCompilerSingle(t *testing.T) {
 			result:     `DECIMAL(946719299.123456)`,
 		},
 		{
+			expression: `UNIX_TIMESTAMP('200001011034581') + 1`,
+			result:     `INT64(946719299)`,
+		},
+		{
 			expression: `UNIX_TIMESTAMP('200001011034581111111') + 1`,
 			result:     `INT64(946719299)`,
 		},
