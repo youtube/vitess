@@ -19,7 +19,10 @@ package vindexes
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
+	"strings"
 
 	"vitess.io/vitess/go/mysql/collations"
 	"vitess.io/vitess/go/sqltypes"
@@ -243,6 +246,110 @@ func firstColsOnly(rowsColValues [][]sqltypes.Value) []sqltypes.Value {
 		firstCols = append(firstCols, val[0])
 	}
 	return firstCols
+}
+
+// numericKeyToUint64 converts a key for the vindexes that read it as an
+// integer (hash, numeric, numeric_static_map, reverse_bits and the region
+// vindexes). MySQL compares an integer column equal to the same integer
+// given as a DECIMAL (1.00), a FLOAT/DOUBLE (1e0) or text ('-13', as
+// produced by e.g. IF(0, 'x', -13)), so those forms must map to the same
+// shard as the integer itself instead of to no shard. A negative key keeps
+// the bit pattern of the signed value, as Hash has always done. A key that
+// is not an integer in the range [math.MinInt64, math.MaxUint64] is an
+// error, and the caller maps it to no destination. Byte-based vindexes and
+// lookups do not use this conversion: their keys keep their original
+// encoding.
+func numericKeyToUint64(id sqltypes.Value) (uint64, error) {
+	switch {
+	case id.IsSigned():
+		num, err := strconv.ParseInt(id.ToString(), 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("cannot parse uint64 from %q", id.ToString())
+		}
+		return uint64(num), nil
+	case id.IsUnsigned():
+		num, err := strconv.ParseUint(id.ToString(), 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("cannot parse uint64 from %q", id.ToString())
+		}
+		return num, nil
+	case id.IsFloat():
+		// Convert from the float64 value, not its text: integral values
+		// large enough to print in exponent form (2e15, 1<<60) must hash
+		// as the integer the float represents.
+		f, err := id.ToFloat64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f ||
+			f < math.MinInt64 || f >= 1<<64 {
+			return 0, fmt.Errorf("cannot parse uint64 from %q", id.ToString())
+		}
+		if f < 0 {
+			return uint64(int64(f)), nil
+		}
+		return uint64(f), nil
+	default:
+		// DECIMAL and text keys: parse the exact decimal text so that
+		// 1.00 and -13.0 are the integers 1 and -13, while 1.5 is not
+		// an integer key at all.
+		return parseIntegralDecimal(id.ToString())
+	}
+}
+
+// parseIntegralDecimal parses s as an exact decimal number and returns it
+// as a uint64 bit pattern if it is an integer in
+// [math.MinInt64, math.MaxUint64].
+func parseIntegralDecimal(s string) (uint64, error) {
+	orig := s
+	s = strings.TrimSpace(s)
+	neg := false
+	if strings.HasPrefix(s, "+") || strings.HasPrefix(s, "-") {
+		neg = s[0] == '-'
+		s = s[1:]
+	}
+	exp := 0
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		var err error
+		exp, err = strconv.Atoi(s[i+1:])
+		if err != nil {
+			return 0, fmt.Errorf("cannot parse uint64 from %q", orig)
+		}
+		s = s[:i]
+	}
+	intPart, fracPart, _ := strings.Cut(s, ".")
+	digits := intPart + fracPart
+	if digits == "" || strings.IndexFunc(digits, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+		return 0, fmt.Errorf("cannot parse uint64 from %q", orig)
+	}
+	digits = strings.TrimLeft(digits, "0")
+	if digits == "" {
+		return 0, nil
+	}
+	// The value is digits * 10^shift.
+	shift := exp - len(fracPart)
+	switch {
+	case shift > 0:
+		if len(digits)+shift > 20 {
+			return 0, fmt.Errorf("cannot parse uint64 from %q", orig)
+		}
+		digits += strings.Repeat("0", shift)
+	case shift < 0:
+		// Integral only if the fractional digits are all zero.
+		if -shift >= len(digits) || strings.TrimRight(digits[len(digits)+shift:], "0") != "" {
+			return 0, fmt.Errorf("cannot parse uint64 from %q", orig)
+		}
+		digits = digits[:len(digits)+shift]
+	}
+	if neg {
+		num, err := strconv.ParseInt("-"+digits, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("cannot parse uint64 from %q", orig)
+		}
+		return uint64(num), nil
+	}
+	num, err := strconv.ParseUint(digits, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("cannot parse uint64 from %q", orig)
+	}
+	return num, nil
 }
 
 // FindUnknownParams a sorted slice of keys in params that are not present in knownParams.
